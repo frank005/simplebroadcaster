@@ -77,6 +77,7 @@ let testState = {
 // Test configuration
 let testConfig = {
     appId: '',
+    appCertificate: '',
     hostsCount: 1,
     audiencesCount: 5,
     channelName: 'simplebroadcast',
@@ -93,8 +94,68 @@ let testConfig = {
     useStringUid: false, // if true, use string UID based on account name
     stringUidPrefix: '', // account name prefix for string UIDs
     publishAudio: true, // if true, publish synthetic audio track
-    publishCamera: false // if true, publish camera video track
+    publishCamera: false, // if true, publish camera video track
+    hostResolution: 'default' // default | 120p..4k (used when audiencesCount === 0 && hostsCount > 0)
 };
+
+const HOST_RESOLUTION_CONFIGS = {
+    'default': null,
+    '120p': '120p_1',
+    '180p': '180p_1',
+    '240p': '240p_1',
+    '360p': '360p_1',
+    '480p': '480p_1',
+    '720p': '720p_1',
+    '1080p': '1080p_1',
+    '1440p': { width: 2560, height: 1440, frameRate: 30, bitrateMax: 4800 },
+    '4k': { width: 3840, height: 2160, frameRate: 30, bitrateMax: 8000 }
+};
+
+async function generateRtcToken(channelName, uid, role) {
+    if (!testConfig.appCertificate) {
+        return null;
+    }
+    if (typeof RtcTokenBuilder === 'undefined') {
+        throw new Error('RtcTokenBuilder is not loaded');
+    }
+    const expireSeconds = Math.max(3600, (testConfig.testDuration || 60) + 300);
+    if (typeof uid === 'string' && uid.length > 0) {
+        return await RtcTokenBuilder.buildTokenWithUserAccount(
+            testConfig.appId,
+            testConfig.appCertificate,
+            channelName,
+            uid,
+            role,
+            expireSeconds,
+            expireSeconds
+        );
+    }
+    return await RtcTokenBuilder.buildTokenWithUid(
+        testConfig.appId,
+        testConfig.appCertificate,
+        channelName,
+        uid || 0,
+        role,
+        expireSeconds,
+        expireSeconds
+    );
+}
+
+async function createHostCameraTrack() {
+    const useCustomResolution =
+        testConfig.audiencesCount === 0 &&
+        testConfig.hostsCount > 0 &&
+        testConfig.hostResolution &&
+        testConfig.hostResolution !== 'default';
+    if (useCustomResolution) {
+        const encoderConfig = HOST_RESOLUTION_CONFIGS[testConfig.hostResolution];
+        if (encoderConfig) {
+            log(`Creating camera video track with resolution: ${testConfig.hostResolution}`);
+            return await AgoraRTC.createCameraVideoTrack({ encoderConfig });
+        }
+    }
+    return await AgoraRTC.createCameraVideoTrack();
+}
 
 function getStringUid(index) {
     const prefix = testConfig.stringUidPrefix || 'user';
@@ -116,6 +177,8 @@ function initializeTestingClient() {
     }
     setupEventListeners();
     setupButtonHandlers();
+    updateConfig();
+    updateHostResolutionVisibility();
     updateUI();
 }
 
@@ -134,8 +197,16 @@ function setupButtonHandlers() {
     
     // Update configuration when form changes
     document.getElementById('appId').onchange = updateConfig;
-    document.getElementById('hostsCount').onchange = updateConfig;
-    document.getElementById('audiencesCount').onchange = updateConfig;
+    const appCertEl = document.getElementById('appCertificate');
+    if (appCertEl) appCertEl.onchange = updateConfig;
+    const hostsCountEl = document.getElementById('hostsCount');
+    hostsCountEl.onchange = handleCountsChange;
+    hostsCountEl.oninput = handleCountsChange;
+    const audiencesCountEl = document.getElementById('audiencesCount');
+    audiencesCountEl.onchange = handleCountsChange;
+    audiencesCountEl.oninput = handleCountsChange;
+    const hostResolutionEl = document.getElementById('hostResolution');
+    if (hostResolutionEl) hostResolutionEl.onchange = updateConfig;
     document.getElementById('channelName').onchange = updateConfig;
     document.getElementById('audienceType').onchange = updateConfig;
     document.getElementById('testDuration').onchange = updateConfig;
@@ -167,9 +238,13 @@ function setupButtonHandlers() {
 
 // Update configuration from form
 function updateConfig() {
-    testConfig.appId = document.getElementById('appId').value;
-    testConfig.hostsCount = parseInt(document.getElementById('hostsCount').value);
-    testConfig.audiencesCount = parseInt(document.getElementById('audiencesCount').value);
+    testConfig.appId = document.getElementById('appId').value.trim();
+    const appCertEl = document.getElementById('appCertificate');
+    testConfig.appCertificate = appCertEl ? appCertEl.value.trim() : '';
+    testConfig.hostsCount = parseInt(document.getElementById('hostsCount').value) || 0;
+    testConfig.audiencesCount = parseInt(document.getElementById('audiencesCount').value) || 0;
+    const hostResolutionEl = document.getElementById('hostResolution');
+    testConfig.hostResolution = hostResolutionEl ? hostResolutionEl.value : 'default';
     testConfig.channelName = document.getElementById('channelName').value;
     testConfig.audienceType = document.getElementById('audienceType').value;
     testConfig.testDuration = parseInt(document.getElementById('testDuration').value);
@@ -238,6 +313,20 @@ function handleHostRandomToggle() {
     updateConfig();
 }
 
+// Show host resolution selector only when audiences === 0 and hosts > 0
+function updateHostResolutionVisibility() {
+    const group = document.getElementById('hostResolutionGroup');
+    if (!group) return;
+    const hostsCount = parseInt(document.getElementById('hostsCount')?.value) || 0;
+    const audiencesCount = parseInt(document.getElementById('audiencesCount')?.value) || 0;
+    group.style.display = (audiencesCount === 0 && hostsCount > 0) ? 'block' : 'none';
+}
+
+function handleCountsChange() {
+    updateConfig();
+    updateHostResolutionVisibility();
+}
+
 // Handle publish camera checkbox change
 function handlePublishCameraChange() {
     const publishCameraEl = document.getElementById('publishCamera');
@@ -254,6 +343,7 @@ function handlePublishCameraChange() {
     
     // Update config
     updateConfig();
+    updateHostResolutionVisibility();
 }
 
 // Start the test
@@ -375,7 +465,8 @@ async function createHostClient(index, channelName) {
     setupClientEventListeners(client, `host-${index}`);
     try {
         const uid = testConfig.useStringUid ? getStringUid(index) : null;
-        await client.join(testConfig.appId, channelName, null, uid);
+        const token = await generateRtcToken(channelName, uid, Role.PUBLISHER);
+        await client.join(testConfig.appId, channelName, token, uid);
         await client.setClientRole('host');
         
         let tracksToPublish = [];
@@ -385,7 +476,7 @@ async function createHostClient(index, channelName) {
             tracksToPublish.push(audioTrack);
         }
         if (testConfig.publishCamera) {
-            const videoTrack = await AgoraRTC.createCameraVideoTrack();
+            const videoTrack = await createHostCameraTrack();
             tracksToPublish.push(videoTrack);
         }
 
@@ -433,7 +524,8 @@ async function createAudienceClient(index, channelName, latencyLevel) {
         
         // If publishCamera is NOT checked, join immediately (audio-only mode)
         if (!testConfig.publishCamera) {
-            await client.join(testConfig.appId, channelName, null, uid);
+            const token = await generateRtcToken(channelName, uid, Role.SUBSCRIBER);
+            await client.join(testConfig.appId, channelName, token, uid);
             await client.setClientRole('audience', { level: latencyLevel });
             clientInfo.uid = client.uid;
             clientInfo.joinState = 'joined';
@@ -565,14 +657,15 @@ async function runHostCycleLoop(clientInfo, hostIndex, channelName, signal, stag
             // Rejoin and publish
             try {
                 const uid = testConfig.useStringUid ? getStringUid(hostIndex) : null;
-                await clientInfo.client.join(testConfig.appId, channelName, null, uid);
+                const token = await generateRtcToken(channelName, uid, Role.PUBLISHER);
+                await clientInfo.client.join(testConfig.appId, channelName, token, uid);
                 await clientInfo.client.setClientRole('host');
                 const tracks = [];
                 if (testConfig.publishAudio) {
                     tracks.push(await createSynthAudioTrack(hostIndex));
                 }
                 if (testConfig.publishCamera) {
-                    tracks.push(await AgoraRTC.createCameraVideoTrack());
+                    tracks.push(await createHostCameraTrack());
                 }
                 if (tracks.length > 0) {
                     await clientInfo.client.publish(tracks);
@@ -817,10 +910,11 @@ async function ensureAudienceJoined(clientInfo) {
     
     try {
         clientInfo.joinState = 'joining';
+        const token = await generateRtcToken(clientInfo.channelName, clientInfo.desiredUid, Role.SUBSCRIBER);
         await clientInfo.client.join(
             testConfig.appId,
             clientInfo.channelName,
-            null,
+            token,
             clientInfo.desiredUid,
             { autoSubscribe: true }
         );

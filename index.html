@@ -332,10 +332,33 @@
                 <label for="appId">App ID:</label>
                 <input type="text" id="appId" placeholder="Enter your Agora App ID">
             </div>
+
+            <div class="form-group">
+                <label for="appCertificate">App Certificate (optional):</label>
+                <input type="text" id="appCertificate" placeholder="Enter your Agora App Certificate to generate tokens">
+                <small>When set, RTC tokens are generated client-side for every host (publisher) and audience (subscriber).</small>
+            </div>
             
             <div class="form-group">
                 <label for="hostsCount">Number of Hosts:</label>
                 <input type="number" id="hostsCount" value="1" min="0">
+            </div>
+
+            <div id="hostResolutionGroup" class="form-group" style="display: none;">
+                <label for="hostResolution">Host Video Resolution (0 audiences mode):</label>
+                <select id="hostResolution">
+                    <option value="default" selected>Default (SDK default / 480p)</option>
+                    <option value="120p">120p (160x120)</option>
+                    <option value="180p">180p (320x180)</option>
+                    <option value="240p">240p (320x240)</option>
+                    <option value="360p">360p (640x360)</option>
+                    <option value="480p">480p (640x480)</option>
+                    <option value="720p">720p (1280x720)</option>
+                    <option value="1080p">1080p (1920x1080)</option>
+                    <option value="1440p">1440p (2560x1440 / 2K)</option>
+                    <option value="4k">4K (3840x2160)</option>
+                </select>
+                <small>Available when Audiences = 0 and Hosts &gt; 0. Applies when Publish Camera is enabled.</small>
             </div>
 
             <div class="form-group">
@@ -470,8 +493,11 @@
         </div>
     </div>
     
-    <!-- Include the Agora Web SDK from CDN and the tester script -->
+    <!-- Include the Agora Web SDK from CDN, token libraries, and the tester script -->
     <script src="https://download.agora.io/sdk/release/AgoraRTC_N.js"></script>
+    <script src="./js/pako.min.js"></script>
+    <script src="./js/AccessToken2.js"></script>
+    <script src="./js/RtcTokenBuilder2.js"></script>
     <script src="./simple.js"></script>
 </body>
 </html>
