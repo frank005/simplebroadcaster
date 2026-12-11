@@ -71,7 +71,9 @@ let testState = {
     hostCycleAbort: null,
     intersectionObserver: null,
     audienceCells: [],
-    synthAudioContext: null // shared so every host's oscillator runs (per-host AudioContexts stay suspended after first await)
+    synthAudioContext: null, // shared so every host's oscillator runs (per-host AudioContexts stay suspended after first await)
+    sharedCameraTrack: null, // one camera capture shared by all hosts (each host publishes a clone)
+    sharedCameraPromise: null
 };
 
 // Test configuration
@@ -94,7 +96,9 @@ let testConfig = {
     useStringUid: false, // if true, use string UID based on account name
     stringUidPrefix: '', // account name prefix for string UIDs
     publishAudio: true, // if true, publish synthetic audio track
-    publishCamera: false, // if true, publish camera video track
+    publishCamera: false, // if true, every host publishes camera video
+    maxHostVideos: 0, // camera mode: max host video streams each audience subscribes to (0 = all)
+    renderHostVideos: 1, // camera mode: how many of those subscribed host videos get rendered on screen
     hostResolution: 'default' // default | 120p..4k (used when audiencesCount === 0 && hostsCount > 0)
 };
 
@@ -141,7 +145,28 @@ async function generateRtcToken(channelName, uid, role) {
     );
 }
 
+// One camera capture for the whole test. Opening a camera per host would not scale to 100+ hosts.
+function getSharedCameraTrack() {
+    if (!testState.sharedCameraPromise) {
+        testState.sharedCameraPromise = AgoraRTC.createCameraVideoTrack()
+            .then(track => {
+                testState.sharedCameraTrack = track;
+                log('Shared camera capture started (every host publishes a clone of it)');
+                return track;
+            })
+            .catch(err => {
+                testState.sharedCameraPromise = null;
+                throw err;
+            });
+    }
+    return testState.sharedCameraPromise;
+}
+
+// Each host gets its own video track backed by a clone of the shared camera.
 async function createHostCameraTrack() {
+    const sharedTrack = await getSharedCameraTrack();
+    const trackOptions = { mediaStreamTrack: sharedTrack.getMediaStreamTrack().clone() };
+
     const useCustomResolution =
         testConfig.audiencesCount === 0 &&
         testConfig.hostsCount > 0 &&
@@ -150,11 +175,10 @@ async function createHostCameraTrack() {
     if (useCustomResolution) {
         const encoderConfig = HOST_RESOLUTION_CONFIGS[testConfig.hostResolution];
         if (encoderConfig) {
-            log(`Creating camera video track with resolution: ${testConfig.hostResolution}`);
-            return await AgoraRTC.createCameraVideoTrack({ encoderConfig });
+            trackOptions.encoderConfig = encoderConfig;
         }
     }
-    return await AgoraRTC.createCameraVideoTrack();
+    return await AgoraRTC.createCustomVideoTrack(trackOptions);
 }
 
 function getStringUid(index) {
@@ -207,6 +231,10 @@ function setupButtonHandlers() {
     audiencesCountEl.oninput = handleCountsChange;
     const hostResolutionEl = document.getElementById('hostResolution');
     if (hostResolutionEl) hostResolutionEl.onchange = updateConfig;
+    const maxHostVideosEl = document.getElementById('maxHostVideos');
+    if (maxHostVideosEl) maxHostVideosEl.onchange = updateConfig;
+    const renderHostVideosEl = document.getElementById('renderHostVideos');
+    if (renderHostVideosEl) renderHostVideosEl.onchange = updateConfig;
     document.getElementById('channelName').onchange = updateConfig;
     document.getElementById('audienceType').onchange = updateConfig;
     document.getElementById('testDuration').onchange = updateConfig;
@@ -245,6 +273,13 @@ function updateConfig() {
     testConfig.audiencesCount = parseInt(document.getElementById('audiencesCount').value) || 0;
     const hostResolutionEl = document.getElementById('hostResolution');
     testConfig.hostResolution = hostResolutionEl ? hostResolutionEl.value : 'default';
+    const maxHostVideosVal = document.getElementById('maxHostVideos')?.value;
+    const parsedMaxHostVideos = parseInt(maxHostVideosVal);
+    testConfig.maxHostVideos = (maxHostVideosVal === '' || maxHostVideosVal == null || isNaN(parsedMaxHostVideos))
+        ? 0
+        : Math.max(1, parsedMaxHostVideos);
+    const renderHostVideosVal = parseInt(document.getElementById('renderHostVideos')?.value);
+    testConfig.renderHostVideos = isNaN(renderHostVideosVal) ? 1 : Math.max(0, renderHostVideosVal);
     testConfig.channelName = document.getElementById('channelName').value;
     testConfig.audienceType = document.getElementById('audienceType').value;
     testConfig.testDuration = parseInt(document.getElementById('testDuration').value);
@@ -329,19 +364,7 @@ function handleCountsChange() {
 
 // Handle publish camera checkbox change
 function handlePublishCameraChange() {
-    const publishCameraEl = document.getElementById('publishCamera');
-    const hostsCountEl = document.getElementById('hostsCount');
-    
-    if (publishCameraEl.checked) {
-        // Set hosts to 1 and disable the input
-        hostsCountEl.value = 1;
-        hostsCountEl.disabled = true;
-    } else {
-        // Re-enable the input
-        hostsCountEl.disabled = false;
-    }
-    
-    // Update config
+    // Hosts count stays editable: every host publishes camera video in camera mode
     updateConfig();
     updateHostResolutionVisibility();
 }
@@ -375,6 +398,7 @@ async function startTest() {
 
         testState.hostCycleAbort = new AbortController();
 
+        prepareVideoWall();
         await createAndJoinClientsLive();
         
         if (testConfig.publishCamera) {
@@ -401,6 +425,10 @@ async function createAndJoinClientsLive() {
     if (testConfig.publishAudio) {
         await ensureSynthAudioContext();
     }
+    // Start the shared camera up front so hosts don't race to open it
+    if (testConfig.publishCamera) {
+        await getSharedCameraTrack();
+    }
     const channel = testConfig.channelName;
     const latencyLevel = testConfig.audienceType === 'interactive' ? 1 : 2;
     const audienceIntervalMs = (testConfig.audienceJoinInterval || 0) * 1000;
@@ -409,8 +437,7 @@ async function createAndJoinClientsLive() {
     // Create hosts
     const hostCycling = testConfig.hostPublishDuration > 0 || testConfig.hostRandomTiming;
     for (let i = 0; i < (testConfig.hostsCount || 0); i++) {
-        const clientInfo = await createHostClient(i, channel);
-        testState.clients.push(clientInfo);
+        const clientInfo = await createHostClient(i, channel); // registers itself in testState.clients
         if (hostCycling) {
             const staggerMs = (testConfig.hostStaggerOffset || 0) * 1000 * i;
             const mode = testConfig.hostRandomTiming ? 'random' : 'fixed';
@@ -463,6 +490,21 @@ async function createAndJoinClientsLive() {
 async function createHostClient(index, channelName) {
     const client = AgoraRTC.createClient({ mode: "live", codec: "vp8" });
     setupClientEventListeners(client, `host-${index}`);
+    // Register before joining so remote-user events that fire during join can find this client
+    const clientInfo = {
+        client,
+        index: `host-${index}`,
+        hostIndex: index,
+        uid: null,
+        channelName,
+        localTracks: []
+    };
+    if (testConfig.publishCamera) {
+        const panel = createHostPanel(index);
+        clientInfo.panelBody = panel.body;
+        clientInfo.panelLabel = panel.label;
+    }
+    testState.clients.push(clientInfo);
     try {
         const uid = testConfig.useStringUid ? getStringUid(index) : null;
         const token = await generateRtcToken(channelName, uid, Role.PUBLISHER);
@@ -488,14 +530,11 @@ async function createHostClient(index, channelName) {
             testConfig.publishCamera ? 'video' : null
         ].filter(Boolean).join('+') || 'none';
         log(`Host ${client.uid} joined channel ${channelName} and published ${mediaTypes}`);
-        
-        return { 
-            client, 
-            index: `host-${index}`, 
-            uid: client.uid, 
-            channelName, 
-            localTracks: tracksToPublish 
-        };
+
+        clientInfo.uid = client.uid;
+        clientInfo.localTracks = tracksToPublish;
+        updateAudienceLabel(clientInfo);
+        return clientInfo;
     } catch (error) {
         log(`Error creating host ${index}: ${error.message}`);
         throw error;
@@ -637,6 +676,7 @@ async function runHostCycleLoop(clientInfo, hostIndex, channelName, signal, stag
                     }
                     clientInfo.localTracks = [];
                 }
+                clearAllHostVideos(clientInfo);
                 await clientInfo.client.leave();
                 cycleCount++;
                 log(`Host ${hostIndex}: left channel (cycle ${cycleCount})`);
@@ -698,40 +738,36 @@ async function runHostCycleLoop(clientInfo, hostIndex, channelName, signal, stag
 function setupClientEventListeners(client, index) {
     client.on("user-published", async (user, mediaType) => {
         try {
-            // Find the client info to check visibility state
             const clientInfo = testState.clients.find(c => c.client === client);
-            
-            // If this is an audience client in visibility-controlled mode (publishCamera enabled)
-            // only subscribe to video if fully visible
-            if (clientInfo && clientInfo.audienceIndex !== undefined && testConfig.publishCamera && mediaType === 'video') {
-                // Check the corresponding cell's visibility
-                const cell = testState.audienceCells[clientInfo.audienceIndex];
-                if (cell && cell.classList.contains('visible-full')) {
-                    await client.subscribe(user, mediaType);
-                    clientInfo.subscribeState = 'subscribed';
-                    log(`Client ${index}: Subscribed to remote user ${user.uid} ${mediaType} (fully visible)`);
-                    
-                    // Play the video track into the audience cell
-                    if (user.videoTrack) {
-                        user.videoTrack.play(cell);
-                        log(`Client ${index}: Playing video in audience cell ${clientInfo.audienceIndex}`);
-                    }
-                } else {
-                    log(`Client ${index}: Skipping subscription to ${mediaType} (not fully visible)`);
+            const isAudience = !!clientInfo && clientInfo.audienceIndex !== undefined;
+
+            if (mediaType === 'video') {
+                if (!clientInfo || !testConfig.publishCamera) return;
+
+                if (!isAudience) {
+                    // Hosts subscribe to other hosts' video (load test); rendering is limited per host
+                    await subscribeHostVideo(clientInfo, user);
                     return;
                 }
-            } else {
-                // For hosts or audio-only mode, subscribe normally
-                await client.subscribe(user, mediaType);
-                if (clientInfo) {
-                    clientInfo.subscribeState = 'subscribed';
+
+                // Audiences in camera mode only subscribe to video while fully visible
+                const cell = testState.audienceCells[clientInfo.audienceIndex];
+                if (cell && cell.classList.contains('visible-full')) {
+                    await subscribeHostVideo(clientInfo, user);
+                } else {
+                    log(`Client ${index}: Skipping subscription to ${mediaType} (not fully visible)`);
                 }
-                log(`Client ${index}: Subscribed to remote user ${user.uid} ${mediaType}`);
-                
-                // Handle playback for non-visibility-controlled clients
-                if (mediaType === "audio") {
+                return;
+            }
+
+            if (mediaType === 'audio') {
+                // Subscribe to audio but keep it muted (volume 0)
+                await client.subscribe(user, 'audio');
+                if (user.audioTrack) {
                     user.audioTrack.play();
+                    user.audioTrack.setVolume(0);
                 }
+                log(`Client ${index}: Subscribed to remote user ${user.uid} audio (muted)`);
             }
         } catch (error) {
             log(`Client ${index}: Error subscribing to user ${user.uid}: ${error.message}`);
@@ -742,7 +778,14 @@ function setupClientEventListeners(client, index) {
         log(`Client ${index}: Remote user ${user.uid} unpublished ${mediaType || 'track'}`);
         const clientInfo = testState.clients.find(c => c.client === client);
         if (clientInfo && mediaType === 'video') {
-            clientInfo.subscribeState = 'unsubscribed';
+            removeHostVideo(clientInfo, user.uid, true);
+        }
+    });
+
+    client.on("user-left", (user) => {
+        const clientInfo = testState.clients.find(c => c.client === client);
+        if (clientInfo) {
+            removeHostVideo(clientInfo, user.uid, false);
         }
     });
     
@@ -764,24 +807,28 @@ function setupClientEventListeners(client, index) {
 // Create the audience table with visibility-based color coding
 function createAudienceTable() {
     const videoContainer = document.getElementById('videoContainer');
-    videoContainer.innerHTML = '';
-    testState.audienceCells = [];
     
     const audienceCount = testConfig.audiencesCount || 0;
     if (audienceCount === 0) {
         return; // No audience clients to display
     }
     
-    // Create table container
+    // Create table container. In camera mode each audience is a full-width row holding its host video tiles.
+    // (The container is prepared by prepareVideoWall() before clients join.)
     const table = document.createElement('div');
-    table.className = 'audience-table';
+    table.className = testConfig.publishCamera ? 'audience-table audience-table-wall' : 'audience-table';
     
     // Create cells for each audience client
     for (let i = 0; i < audienceCount; i++) {
         const cell = document.createElement('div');
-        cell.className = 'audience-cell visible-none';
-        cell.textContent = `Audience ${i}`;
+        cell.className = testConfig.publishCamera
+            ? 'audience-cell host-wall visible-none'
+            : 'audience-cell visible-none';
         cell.dataset.index = i;
+        const label = document.createElement('span');
+        label.className = 'audience-label';
+        label.textContent = `Audience ${i}`;
+        cell.appendChild(label);
         table.appendChild(cell);
         testState.audienceCells.push(cell);
     }
@@ -937,6 +984,7 @@ async function ensureAudienceLeft(clientInfo) {
     
     try {
         clientInfo.joinState = 'leaving';
+        clearAllHostVideos(clientInfo);
         await clientInfo.client.leave();
         clientInfo.joinState = 'disconnected';
         clientInfo.subscribeState = 'unsubscribed';
@@ -948,28 +996,12 @@ async function ensureAudienceLeft(clientInfo) {
     }
 }
 
-// Ensure an audience client is subscribed to remote video tracks
+// Ensure an audience client is subscribed to remote host video (up to maxHostVideos)
 async function ensureAudienceSubscribed(clientInfo) {
-    if (clientInfo.subscribeState === 'subscribed') {
-        return; // Already subscribed
-    }
-    
     try {
-        // Get all remote users
-        const remoteUsers = clientInfo.client.remoteUsers;
-        for (const user of remoteUsers) {
+        for (const user of clientInfo.client.remoteUsers) {
             if (user.hasVideo) {
-                // Subscribe if not already subscribed
-                if (!user.videoTrack) {
-                    await clientInfo.client.subscribe(user, 'video');
-                }
-                
-                // Play the video track into the audience cell
-                const cell = testState.audienceCells[clientInfo.audienceIndex];
-                if (cell && user.videoTrack) {
-                    user.videoTrack.play(cell);
-                    log(`Audience ${clientInfo.audienceIndex} subscribed and playing video from user ${user.uid}`);
-                }
+                await subscribeHostVideo(clientInfo, user);
             }
         }
         clientInfo.subscribeState = 'subscribed';
@@ -978,31 +1010,183 @@ async function ensureAudienceSubscribed(clientInfo) {
     }
 }
 
-// Ensure an audience client is unsubscribed from remote tracks
+// Subscribe one audience to one host's video. Every host (up to the subscribe limit) is subscribed,
+// but only the first `renderHostVideos` of them get a tile in the audience cell.
+async function subscribeHostVideo(clientInfo, user) {
+    if (!clientInfo.hostSubs) clientInfo.hostSubs = new Map();
+    const key = String(user.uid);
+    if (clientInfo.hostSubs.has(key)) return; // already subscribed or in progress
+
+    if (!getTileContainer(clientInfo)) return;
+
+    const subLimit = testConfig.maxHostVideos || 0; // 0 = subscribe to all
+    if (subLimit > 0 && clientInfo.hostSubs.size >= subLimit) {
+        if (!clientInfo.capLogged) {
+            clientInfo.capLogged = true;
+            log(`Audience ${clientInfo.audienceIndex}: reached subscribe limit (${subLimit}), ignoring others`);
+        }
+        return;
+    }
+
+    // Reserve the slot before awaiting so concurrent events don't double-subscribe
+    clientInfo.hostSubs.set(key, { tile: null, subscribed: false });
+    try {
+        await clientInfo.client.subscribe(user, 'video');
+    } catch (error) {
+        clientInfo.hostSubs.delete(key);
+        throw error;
+    }
+    if (!clientInfo.hostSubs.has(key)) {
+        // Host was removed while subscribing
+        clientInfo.client.unsubscribe(user, 'video').catch(() => { /* ignore */ });
+        return;
+    }
+    if (!user.videoTrack) {
+        clientInfo.hostSubs.delete(key); // host unpublished while subscribing
+        return;
+    }
+
+    clientInfo.hostSubs.get(key).subscribed = true;
+    clientInfo.subscribeState = 'subscribed';
+    renderPendingHosts(clientInfo);
+    updateAudienceLabel(clientInfo);
+    log(`Audience ${clientInfo.audienceIndex}: subscribed to host ${key} video (${clientInfo.hostSubs.size} subscribed, ${countRenderedHosts(clientInfo)} rendered)`);
+}
+
+function countRenderedHosts(clientInfo) {
+    if (!clientInfo || !clientInfo.hostSubs) return 0;
+    let n = 0;
+    for (const entry of clientInfo.hostSubs.values()) {
+        if (entry.tile) n++;
+    }
+    return n;
+}
+
+// Fill free render slots with subscribed hosts that don't have a tile yet
+function renderPendingHosts(clientInfo) {
+    const container = getTileContainer(clientInfo);
+    if (!container || !clientInfo.hostSubs) return;
+    const renderLimit = testConfig.renderHostVideos;
+    let rendered = countRenderedHosts(clientInfo);
+
+    for (const [key, entry] of clientInfo.hostSubs) {
+        if (rendered >= renderLimit) break;
+        if (!entry.subscribed || entry.tile) continue;
+        const user = clientInfo.client.remoteUsers.find(u => String(u.uid) === key);
+        if (!user || !user.videoTrack) continue;
+
+        const tile = document.createElement('div');
+        tile.className = 'host-tile';
+        tile.dataset.uid = key;
+        const tag = document.createElement('span');
+        tag.className = 'host-tile-label';
+        tag.textContent = key;
+        tile.appendChild(tag);
+        container.appendChild(tile);
+        user.videoTrack.play(tile);
+
+        entry.tile = tile;
+        rendered++;
+    }
+}
+
+// Drop one host: remove its tile, optionally unsubscribe, and promote a waiting host into the freed slot
+function removeHostVideo(clientInfo, uid, unsubscribe, promote = true) {
+    if (!clientInfo || !clientInfo.hostSubs) return;
+    const key = String(uid);
+    const entry = clientInfo.hostSubs.get(key);
+    if (!entry) return;
+
+    clientInfo.hostSubs.delete(key);
+    if (entry.tile) entry.tile.remove();
+
+    const user = clientInfo.client.remoteUsers.find(u => String(u.uid) === key);
+    if (unsubscribe && user) {
+        if (user.videoTrack) {
+            try { user.videoTrack.stop(); } catch (e) { /* ignore */ }
+        }
+        clientInfo.client.unsubscribe(user, 'video').catch(() => { /* host already gone */ });
+    }
+
+    if (promote) renderPendingHosts(clientInfo);
+    updateAudienceLabel(clientInfo);
+}
+
+// Drop all hosts for an audience (used when going partial/none/leaving)
+function clearAllHostVideos(clientInfo, unsubscribe = false) {
+    if (!clientInfo || !clientInfo.hostSubs) return;
+    for (const key of Array.from(clientInfo.hostSubs.keys())) {
+        removeHostVideo(clientInfo, key, unsubscribe, false);
+    }
+    clientInfo.capLogged = false;
+}
+
+// Audiences render into their cell; hosts render into their own panel in the host wall
+function getTileContainer(clientInfo) {
+    if (clientInfo.audienceIndex !== undefined) {
+        return testState.audienceCells[clientInfo.audienceIndex] || null;
+    }
+    return clientInfo.panelBody || null;
+}
+
+function getLabelElement(clientInfo) {
+    if (clientInfo.audienceIndex !== undefined) {
+        const cell = testState.audienceCells[clientInfo.audienceIndex];
+        return cell ? cell.querySelector('.audience-label') : null;
+    }
+    return clientInfo.panelLabel || null;
+}
+
+function updateAudienceLabel(clientInfo) {
+    const label = getLabelElement(clientInfo);
+    if (!label) return;
+    const base = clientInfo.audienceIndex !== undefined
+        ? `Audience ${clientInfo.audienceIndex}`
+        : `Host ${clientInfo.hostIndex}`;
+    const subscribed = clientInfo.hostSubs ? clientInfo.hostSubs.size : 0;
+    const rendered = countRenderedHosts(clientInfo);
+    label.textContent = testConfig.publishCamera
+        ? `${base} (subscribed ${subscribed}, rendering ${rendered})`
+        : base;
+}
+
+// Create the host wall (one panel per host) before clients join, in camera mode
+function prepareVideoWall() {
+    const videoContainer = document.getElementById('videoContainer');
+    videoContainer.innerHTML = '';
+    testState.audienceCells = [];
+    if (testConfig.publishCamera) {
+        const wall = document.createElement('div');
+        wall.id = 'hostWall';
+        wall.className = 'host-wall-grid';
+        videoContainer.appendChild(wall);
+    }
+}
+
+function createHostPanel(index) {
+    const wall = document.getElementById('hostWall');
+    if (!wall) return { body: null, label: null };
+    const panel = document.createElement('div');
+    panel.className = 'host-panel';
+    const label = document.createElement('span');
+    label.className = 'host-panel-label';
+    label.textContent = `Host ${index}`;
+    const body = document.createElement('div');
+    body.className = 'host-panel-body';
+    panel.appendChild(label);
+    panel.appendChild(body);
+    wall.appendChild(panel);
+    return { body, label };
+}
+
+// Ensure an audience client is unsubscribed from all remote host video (audio stays subscribed, muted)
 async function ensureAudienceUnsubscribed(clientInfo) {
     if (clientInfo.subscribeState === 'unsubscribed') {
         return; // Already unsubscribed
     }
     
     try {
-        // Get all remote users
-        const remoteUsers = clientInfo.client.remoteUsers;
-        for (const user of remoteUsers) {
-            if (user.hasVideo && user.videoTrack) {
-                // Stop playing the video in the cell
-                user.videoTrack.stop();
-                await clientInfo.client.unsubscribe(user, 'video');
-                log(`Audience ${clientInfo.audienceIndex} unsubscribed from user ${user.uid} video`);
-            }
-        }
-        
-        // Clear the cell content to remove the video element
-        const cell = testState.audienceCells[clientInfo.audienceIndex];
-        if (cell) {
-            // Keep the text label but remove any video elements
-            cell.textContent = `Audience ${clientInfo.audienceIndex}`;
-        }
-        
+        clearAllHostVideos(clientInfo, true);
         clientInfo.subscribeState = 'unsubscribed';
     } catch (error) {
         log(`Error unsubscribing audience ${clientInfo.audienceIndex}: ${error.message}`);
@@ -1126,6 +1310,17 @@ async function stopTest() {
     
     // Clear clients array
     testState.clients = [];
+
+    if (testState.sharedCameraTrack) {
+        try {
+            testState.sharedCameraTrack.close();
+        } catch (e) {
+            log(`Shared camera close: ${e.message}`);
+        }
+        testState.sharedCameraTrack = null;
+        testState.sharedCameraPromise = null;
+        log('Shared camera released');
+    }
 
     if (testState.synthAudioContext) {
         try {

@@ -307,6 +307,74 @@
             text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.8);
             transition: background-color 0.3s ease;
         }
+        .host-wall-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+        .host-panel {
+            border: 1px solid var(--color-border);
+            border-radius: 6px;
+            padding: 4px;
+            background-color: var(--color-bg-surface);
+        }
+        .host-panel-label {
+            display: block;
+            font-size: 12px;
+            font-weight: bold;
+            margin-bottom: 4px;
+            color: var(--color-text);
+        }
+        .host-panel-body {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+            gap: 4px;
+        }
+        .audience-table.audience-table-wall {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .audience-cell.host-wall {
+            width: 100%;
+            height: auto;
+            min-height: 200px;
+            box-sizing: border-box;
+            padding: 6px;
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(140px, 220px));
+            grid-auto-rows: min-content;
+            align-content: start;
+            justify-content: start;
+            gap: 4px;
+            font-size: 12px;
+        }
+        .audience-cell.host-wall .audience-label {
+            grid-column: 1 / -1;
+            text-align: left;
+            padding: 2px 4px;
+        }
+        .host-tile {
+            position: relative;
+            aspect-ratio: 4 / 3;
+            background: #000000;
+            border-radius: 4px;
+            overflow: hidden;
+        }
+        .host-tile .agora_video_player {
+            width: 100% !important;
+            height: 100% !important;
+        }
+        .host-tile-label {
+            position: absolute;
+            left: 4px;
+            bottom: 2px;
+            z-index: 1;
+            font-size: 10px;
+            color: #ffffff;
+            text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.9);
+        }
         .audience-cell.visible-full {
             background-color: var(--color-audience-full);
         }
@@ -370,8 +438,15 @@
                 <br>
                 <label class="checkbox-label">
                     <input type="checkbox" id="publishCamera" class="checkbox-inline">
-                    Publish Camera
+                    Publish Camera (every host publishes video)
                 </label>
+                <div class="margin-top-sm">
+                    <label for="maxHostVideos">Host Videos to Subscribe per Audience:</label>
+                    <input type="number" id="maxHostVideos" value="" min="1" step="1" placeholder="blank = all">
+                    <label for="renderHostVideos" class="label-spaced">Host Videos to Render per Audience:</label>
+                    <input type="number" id="renderHostVideos" value="1" min="0" step="1">
+                    <small>Camera mode: audiences subscribe to host video (all, or up to the first field) but only render the first N on screen. Audio from all hosts is subscribed but muted.</small>
+                </div>
             </div>
 
             <div class="form-group">
